@@ -17,6 +17,9 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
+from pandas.tseries.holiday import (AbstractHolidayCalendar, Holiday, nearest_workday, sunday_to_monday, GoodFriday,
+                                    USMartinLutherKingJr, USPresidentsDay, USMemorialDay,
+                                    USLaborDay, USThanksgivingDay)
 import matplotlib
 matplotlib.use("Agg")                     # draw to files/web, no desktop window
 import matplotlib.pyplot as plt
@@ -40,18 +43,20 @@ warnings.filterwarnings("ignore")
 PRICE_COLS = ["Open", "High", "Low", "Close", "Volume"]
 
 
-# ── 1. Data ──────────────────────────────────────────────────────────────────
 def load_prices(ticker, years=6):
+    if not ticker or any(ch in ticker for ch in " ,;"):
+        raise ValueError("Enter one ticker symbol, e.g. NVDA.")
     end = datetime.today() + timedelta(days=1)          # include today's close if there is one
     start = end - timedelta(days=years * 365 + 60)
     raw = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=True)
     if raw.empty:
         raise ValueError(f"No price data found for '{ticker}'. Check the ticker symbol.")
     raw.columns = [c[0] if isinstance(c, tuple) else c for c in raw.columns]
-    return raw[PRICE_COLS].dropna()
+    # Round to cents: Yahoo's adjusted prices wobble in the 5th decimal between downloads,
+    # which would otherwise change the results slightly on every run.
+    return raw[PRICE_COLS].dropna().round({"Open": 2, "High": 2, "Low": 2, "Close": 2})
 
 
-# ── 2. Features ──────────────────────────────────────────────────────────────
 def make_features(raw, horizon):
     """Add ~120 indicators that use only past and present prices (no peeking ahead)."""
     df = raw.copy()
@@ -116,7 +121,7 @@ def make_features(raw, horizon):
     df["obv_ratio"] = df["obv"] / df["obv"].rolling(20).mean().replace(0, 1)
 
     dow, month, quarter, doy = df.index.dayofweek, df.index.month, df.index.quarter, df.index.dayofyear
-    for name, val, period in [("wk", dow, 5), ("yr", doy, 252), ("mo", month, 12), ("q", quarter, 4)]:
+    for name, val, period in [("wk", dow, 5), ("yr", doy, 365.25), ("mo", month, 12), ("q", quarter, 4)]:
         df[f"sin_{name}"] = np.sin(2 * np.pi * val / period)
         df[f"cos_{name}"] = np.cos(2 * np.pi * val / period)
 
@@ -131,15 +136,24 @@ def make_features(raw, horizon):
         df[f"lag_close{lag}"] = c.shift(lag)
         df[f"lag_ret{lag}"] = df["ret1"].shift(lag)
 
+    # Dollar amounts become ratios to today's close, so the models see the same scale
+    # whether the stock trades at $15 or $200 (tree models can't extrapolate past
+    # the prices they were trained on).
+    level = [col for col in df.columns if col.startswith(
+        ("sma", "ema", "bb_up", "bb_lo", "bb_mid", "lag_close", "ich_", "macd"))] + ["kama", "vwap", "dpo"]
+    df[level] = df[level].div(c, axis=0)
+    df = df.drop(columns=["obv", "atr"])         # kept as obv_ratio and atr_pct
+
     feats = [col for col in df.columns if col not in PRICE_COLS]
+    # Drop unusable days first (e.g. a zero-volume day makes some features infinite),
+    # so that "`horizon` rows later" really is `horizon` trading days later.
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=feats)
     # Target: log-return from today's close to the close `horizon` trading days later.
     # It is empty for the last `horizon` days; those rows are kept for the live forecast.
-    df["target"] = np.log(c.shift(-horizon) / c)
-    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=feats)
+    df["target"] = np.log(df["Close"].shift(-horizon) / df["Close"])
     return df, feats
 
 
-# ── 3. Models ────────────────────────────────────────────────────────────────
 def ml_models():
     """(name, model, which inputs it gets: 's' = robust-scaled, 'q' = quantile-normalised)."""
     mlp = dict(solver="adam", early_stopping=True, validation_fraction=0.15, verbose=False)
@@ -173,13 +187,20 @@ def ml_models():
     ]
 
 
-def fit_ml(name, model, X, y, Xva, yva):
-    if name == "XGBoost":
-        model.fit(X, y, eval_set=[(Xva, yva)], verbose=False)
-    elif name == "LightGBM":
-        model.fit(X, y, eval_set=[(Xva, yva)], callbacks=[lgb.early_stopping(50, verbose=False)])
-    else:
+def fit_ml(name, model, X, y, horizon):
+    """XGBoost and LightGBM decide when to stop on the last 15% of the training rows,
+    leaving the validation set untouched for the ensemble weights."""
+    if name not in ("XGBoost", "LightGBM"):
         model.fit(X, y)
+        return
+    cut = int(len(X) * 0.85)
+    fit_rows, stop_rows = slice(0, cut - horizon), slice(cut, len(X))
+    eval_set = [(X[stop_rows], y[stop_rows])]
+    if name == "XGBoost":
+        model.fit(X[fit_rows], y[fit_rows], eval_set=eval_set, verbose=False)
+    else:
+        model.fit(X[fit_rows], y[fit_rows], eval_set=eval_set,
+                  callbacks=[lgb.early_stopping(50, verbose=False)])
 
 
 def holt_forecasts(close, fit, origins, horizon):
@@ -204,7 +225,6 @@ def statespace_forecasts(res, close, origins, horizon):
     return np.array([res.apply(close[: t + 1]).forecast(horizon)[-1] for t in origins])
 
 
-# ── 4. Scoring ───────────────────────────────────────────────────────────────
 def score(actual, pred, now, base_mae):
     mae = np.mean(np.abs(actual - pred))
     moved = pred != now
@@ -218,7 +238,6 @@ def score(actual, pred, now, base_mae):
     }
 
 
-# ── 5. Monte Carlo ───────────────────────────────────────────────────────────
 def monte_carlo(close, horizon, n_sim, seed=42):
     """Simulate price paths: normal daily moves plus occasional jumps (Merton jump-diffusion),
     with both parts estimated from past daily returns."""
@@ -237,16 +256,30 @@ def monte_carlo(close, horizon, n_sim, seed=42):
     return bands, (paths[:, -1] > close.iloc[-1]).mean() * 100
 
 
+class USMarketHolidays(AbstractHolidayCalendar):
+    """Days the New York stock exchanges are closed (the regular yearly holidays)."""
+    rules = [
+        # New Year on a Saturday is not made up on the Friday before (the market stays open)
+        Holiday("New Year's Day", month=1, day=1, observance=sunday_to_monday),
+        USMartinLutherKingJr, USPresidentsDay, GoodFriday, USMemorialDay,
+        Holiday("Juneteenth", month=6, day=19, start_date="2022-01-01", observance=nearest_workday),
+        Holiday("Independence Day", month=7, day=4, observance=nearest_workday),
+        USLaborDay, USThanksgivingDay,
+        Holiday("Christmas", month=12, day=25, observance=nearest_workday),
+    ]
+
+
 def next_trading_days(start, n):
+    """The next n US trading days after `start` (skips weekends and market holidays)."""
+    holidays = set(USMarketHolidays().holidays(start, start + timedelta(days=n * 2 + 14)))
     days, d = [], start
     while len(days) < n:
         d += timedelta(days=1)
-        if d.weekday() < 5:                                # skips weekends, not holidays
+        if d.weekday() < 5 and d not in holidays:
             days.append(d)
     return days
 
 
-# ── Everything together ──────────────────────────────────────────────────────
 def run(ticker="NVDA", horizon=5, n_sim=20_000, log=print):
     log(f"Downloading {ticker} prices...")
     raw = load_prices(ticker)
@@ -275,7 +308,7 @@ def run(ticker="NVDA", horizon=5, n_sim=20_000, log=print):
     for name, model, kind in ml_models():
         log(f"  training {name}")
         f = inputs[kind]
-        fit_ml(name, model, f(X[tr]), to_y(y[tr]), f(X[va]), to_y(y[va]))
+        fit_ml(name, model, f(X[tr]), to_y(y[tr]), horizon)
         to_price = lambda Z, rows: close[rows] * np.exp(sy.inverse_transform(model.predict(f(Z))[:, None]).ravel())
         val[name], test[name] = to_price(X[va], va), to_price(X[te], te)
         future[name] = float(to_price(X_now, [len(df) - 1])[0])
@@ -290,17 +323,25 @@ def run(ticker="NVDA", horizon=5, n_sim=20_000, log=print):
                 best = m
         except Exception:
             pass
-    ts_models = {"ARIMA": lambda rows: statespace_forecasts(best, close, rows, horizon)}
+    ts_models = {}
+    if best is not None:
+        ts_models["ARIMA"] = lambda rows: statespace_forecasts(best, close, rows, horizon)
     holt = ExponentialSmoothing(train_close, trend="add", damped_trend=True).fit()
     ts_models["Holt"] = lambda rows: holt_forecasts(close, holt, rows, horizon)
     try:
-        sarimax = SARIMAX(train_close, order=(2, 1, 2), seasonal_order=(1, 1, 1, 5)).fit(disp=False)
+        sarimax = SARIMAX(train_close, order=(2, 1, 2), seasonal_order=(1, 1, 1, 5)).fit(disp=False, maxiter=200)
         ts_models["SARIMAX"] = lambda rows: statespace_forecasts(sarimax, close, rows, horizon)
     except Exception as e:
         log(f"  SARIMAX skipped: {e}")
     for name, fc in ts_models.items():
         val[name], test[name] = fc(va), fc(te)
         future[name] = float(fc(np.array([len(df) - 1]))[0])
+
+    # Leave out any model that produced missing or infinite numbers
+    invalid = [k for k in val if not all(np.isfinite(d[k]).all() for d in (val, test, future))]
+    for k in invalid:
+        log(f"  {k} dropped: it produced invalid numbers")
+        del val[k], test[k], future[k]
 
     # Ensemble: weights from validation error only, so the test score stays honest
     actual_va, actual_te = close[va + horizon], close[te + horizon]
@@ -331,7 +372,6 @@ def run(ticker="NVDA", horizon=5, n_sim=20_000, log=print):
     }
 
 
-# ── Charts ───────────────────────────────────────────────────────────────────
 INK, MUTED, ACCENT, BAND = "#1a1a1a", "#8a8a8a", "#76b900", "#76b900"
 
 
@@ -359,11 +399,20 @@ def plot_forecast(res, ax=None):
     ax.plot([dates[0], dates[-1]], [last, ens], color=ACCENT, lw=2.2)
     ax.scatter([dates[-1]], [ens], color=ACCENT, s=40, zorder=3)
 
-    x_lab = dates[-1] + timedelta(days=2)
-    ax.text(x_lab, ens, f"Models: ${ens:,.2f}", color=ACCENT, va="center", fontsize=10, fontweight="bold")
-    ax.text(x_lab, b[95][-1], f"${b[95][-1]:,.0f}  top of 90% range", color=MUTED, va="center", fontsize=8.5)
-    ax.text(x_lab, b[5][-1], f"${b[5][-1]:,.0f}  bottom of 90% range", color=MUTED, va="center", fontsize=8.5)
-    ax.text(dates[-1], last, " no change", color=MUTED, va="center", ha="left", fontsize=8.5)
+    # Labels to the right of the forecast, nudged apart so they never overlap
+    labels = sorted([
+        (b[5][-1], f"${b[5][-1]:,.0f}  bottom of 90% range", MUTED, "normal"),
+        (last, f"${last:,.2f}  no change", MUTED, "normal"),
+        (ens, f"${ens:,.2f}  models", ACCENT, "bold"),
+        (b[95][-1], f"${b[95][-1]:,.0f}  top of 90% range", MUTED, "normal"),
+    ])
+    lo_y, hi_y = min(hist.min(), b[5][-1]), max(hist.max(), b[95][-1])
+    gap, placed = (hi_y - lo_y) * 0.06, []
+    for y, text, color, weight in labels:
+        y = max(y, placed[-1] + gap) if placed else y
+        placed.append(y)
+        ax.text(dates[-1] + timedelta(days=2), y, text, color=color, va="center",
+                fontsize=9, fontweight=weight)
     ax.set_xlim(hist.index[0], dates[-1] + timedelta(days=22))
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
     ax.yaxis.set_major_formatter(lambda v, _: f"${v:,.0f}")
@@ -387,7 +436,8 @@ def plot_scores(res, ax=None):
         if v < lo:                                    # cut-off bar: value inside its end
             ax.text(s + 0.5, i, f"{v:+.0f}%", va="center", ha="left", fontsize=8.5, color=INK)
         else:
-            ax.text(v + (0.3 if v >= 0 else -0.3), i, f"{v:+.1f}%", va="center",
+            label = f"{v:+.1f}%" if abs(v) >= 0.1 else f"{v:+.2f}%"
+            ax.text(v + (0.3 if v >= 0 else -0.3), i, label, va="center",
                     ha="left" if v >= 0 else "right", fontsize=8.5, color=INK)
     ax.set_xlim(lo - pad, hi + pad)
     ax.xaxis.set_major_formatter(lambda v, _: f"{v:+.0f}%")
