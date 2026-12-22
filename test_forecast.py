@@ -1,11 +1,15 @@
 """Quick checks that need no internet. Run:  python test_forecast.py"""
 
-from datetime import datetime
+from datetime import date, datetime
 
 import numpy as np
 import pandas as pd
 
-from nvidia_prediction import make_features, next_trading_days, score
+from statsmodels.tsa.holtwinters import ExponentialSmoothing
+
+import nvidia_prediction
+from nvidia_prediction import (fit_ml, holt_forecasts, last_completed_day, load_prices,
+                               make_features, ml_models, monte_carlo, next_trading_days, score, split_by_time)
 
 
 def fake_prices(n=600, seed=0):
@@ -34,8 +38,60 @@ def test_features_are_scale_free():
     big[["Open", "High", "Low", "Close"]] *= 10             # same moves, 10x the price
     a, feats = make_features(raw, 5)
     b, _ = make_features(big, 5)
-    level_free = [f for f in feats if f != "eom"]         # ease-of-movement is in price units
-    assert np.allclose(a[level_free].values, b[level_free].values, rtol=1e-6, atol=1e-9)
+    assert np.allclose(a[feats].values, b[feats].values, rtol=1e-6, atol=1e-9)
+
+
+def test_features_do_not_peek_at_future_prices():
+    raw = fake_prices()
+    full, feats = make_features(raw, 5)
+    cut, _ = make_features(raw.iloc[:-50], 5)               # same data without the last 50 days
+    # A feature that needs tomorrow's price would be empty on the newest day, and that day dropped
+    assert cut.index[-1] == raw.index[-51]
+    assert np.allclose(full.loc[cut.index, feats].values, cut[feats].values, rtol=1e-6, atol=1e-9)
+
+
+def test_split_is_in_time_order_with_gaps():
+    train, val, test = split_by_time(1000, horizon=5)
+    assert train[-1] + 5 < val[0] and val[-1] + 5 < test[0]  # no target reaches the next period
+    assert test[-1] == 999
+
+
+def test_neural_networks_do_not_memorise_noise():
+    rng = np.random.default_rng(0)
+    X, y = rng.normal(size=(900, 100)), rng.normal(size=900)  # y has nothing to do with X
+    for name, model, _ in ml_models():
+        if name.startswith("MLP"):
+            fit_ml(name, model, X, y, horizon=5)
+            explained = 1 - np.mean((model.predict(X) - y) ** 2) / y.var()
+            assert explained < 0.2, f"{name} explains {explained:.0%} of pure noise"
+
+
+def test_holt_matches_statsmodels_and_does_not_peek():
+    close = fake_prices()["Close"].values
+    fit = ExponentialSmoothing(close[:400], trend="add", damped_trend=True).fit()
+    ours = holt_forecasts(close, fit, np.array([399]), horizon=5)[0]
+    assert np.isclose(ours, fit.forecast(5)[-1])
+
+
+def test_monte_carlo_spread_matches_past_moves():
+    close = fake_prices(n=3000)["Close"]                    # daily moves of about 2%
+    bands, _ = monte_carlo(close, horizon=5, n_sim=20_000)
+    spread = np.log(bands[95][-1] / bands[5][-1])
+    expected = 2 * 1.645 * 0.02 * np.sqrt(5)                # 90% range of a normal distribution
+    assert 0.9 * expected < spread < 1.4 * expected
+
+
+def test_unfinished_trading_day_is_left_out():
+    assert last_completed_day(datetime(2026, 12, 22, 15, 19)) == date(2026, 12, 21)
+    assert last_completed_day(datetime(2026, 12, 22, 16, 30)) == date(2026, 12, 22)
+    raw = fake_prices()
+    real = nvidia_prediction.yf.download, nvidia_prediction.last_completed_day
+    try:                                                    # pretend the last row is still trading
+        nvidia_prediction.yf.download = lambda *args, **kwargs: raw
+        nvidia_prediction.last_completed_day = lambda: raw.index[-2].date()
+        assert load_prices("TEST").index[-1] == raw.index[-2]
+    finally:
+        nvidia_prediction.yf.download, nvidia_prediction.last_completed_day = real
 
 
 def test_trading_days_skip_weekends_and_holidays():

@@ -1,4 +1,16 @@
+# Python
 .venv/
-.DS_Store
 __pycache__/
 *.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Private settings and secrets
+.env
+.streamlit/secrets.toml
+.claude/
+
+# The chart each terminal run saves (example_forecast.png is the one kept in the repo)
+nvidia_prediction.png
+
+.DS_Store

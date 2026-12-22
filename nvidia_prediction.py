@@ -1,7 +1,8 @@
 """
 Predict a stock's closing price a few trading days ahead.
 
-16 models each predict the price `horizon` days ahead. Every model is scored against
+16 models each predict the price `horizon` days ahead, and an ensemble (a weighted
+average) combines them. Every model is scored against
 the simplest possible guess, "the price stays the same" (the no-change baseline):
 if a model can't beat that on past data, its forecast isn't worth much.
 A Monte Carlo simulation gives the likely range.
@@ -13,7 +14,8 @@ Run as a web page:     streamlit run app.py
 import itertools
 import os
 import warnings
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -43,18 +45,34 @@ warnings.filterwarnings("ignore")
 PRICE_COLS = ["Open", "High", "Low", "Close", "Volume"]
 
 
+def last_completed_day(now=None):
+    """The latest date whose US trading day is over (after 16:15 New York time, today counts)."""
+    now = now or datetime.now(ZoneInfo("America/New_York"))
+    done = now.time() >= time(16, 15)
+    return now.date() if done else now.date() - timedelta(days=1)
+
+
 def load_prices(ticker, years=6):
+    """Daily prices from Yahoo Finance, completed trading days only."""
     if not ticker or any(ch in ticker for ch in " ,;"):
         raise ValueError("Enter one ticker symbol, e.g. NVDA.")
     end = datetime.today() + timedelta(days=1)          # include today's close if there is one
     start = end - timedelta(days=years * 365 + 60)
     raw = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=True)
     if raw.empty:
-        raise ValueError(f"No price data found for '{ticker}'. Check the ticker symbol.")
+        raise ValueError(f"No price data came back for '{ticker}'. Check the ticker symbol and your "
+                         "internet connection. Yahoo may also be limiting requests; try again later.")
     raw.columns = [c[0] if isinstance(c, tuple) else c for c in raw.columns]
+    raw = raw[PRICE_COLS].dropna()
+    # While the market is open, Yahoo's newest row is a price so far, not a close: leave it out
+    raw = raw[raw.index.date <= last_completed_day()]
+    if (raw["Volume"] == 0).all():
+        raise ValueError(f"'{ticker}' has no trading volume data, which the models need.")
     # Round to cents: Yahoo's adjusted prices wobble in the 5th decimal between downloads,
-    # which would otherwise change the results slightly on every run.
-    return raw[PRICE_COLS].dropna().round({"Open": 2, "High": 2, "Low": 2, "Close": 2})
+    # which would otherwise change the results slightly on every run. Prices that have been
+    # under $10 keep 4 decimals, because a cent is a big step for them.
+    decimals = 2 if raw["Close"].min() >= 10 else 4
+    return raw.round({col: decimals for col in ["Open", "High", "Low", "Close"]})
 
 
 def make_features(raw, horizon):
@@ -62,6 +80,8 @@ def make_features(raw, horizon):
     df = raw.copy()
     c, h, l, v = df["Close"], df["High"], df["Low"], df["Volume"]
 
+    # Trend: returns over p days, moving averages (sma/ema), price relative to them (rsma/rema),
+    # Bollinger bands (bb_) and RSI
     for p in [1, 2, 3, 5, 10, 20, 60]:
         df[f"ret{p}"] = c.pct_change(p)
         df[f"lret{p}"] = np.log(c / c.shift(p))
@@ -78,6 +98,7 @@ def make_features(raw, horizon):
     for w in [7, 14, 21, 28]:
         df[f"rsi{w}"] = ta.momentum.RSIIndicator(c, window=w).rsi()
 
+    # Momentum: is the price rising or falling, and how fast?
     st = ta.momentum.StochasticOscillator(h, l, c)
     df["stoch_k"], df["stoch_d"] = st.stoch(), st.stoch_signal()
     mc = ta.trend.MACD(c)
@@ -90,6 +111,7 @@ def make_features(raw, horizon):
     df["ppo"] = ta.momentum.PercentagePriceOscillator(c).ppo()
     df["kama"] = ta.momentum.KAMAIndicator(c).kama()
 
+    # Trend strength and direction (dpo = detrended price, mi = mass index)
     adx = ta.trend.ADXIndicator(h, l, c)
     df["adx"], df["adx_p"], df["adx_n"] = adx.adx(), adx.adx_pos(), adx.adx_neg()
     ar = ta.trend.AroonIndicator(h, l)
@@ -101,6 +123,7 @@ def make_features(raw, horizon):
     df["trix"] = ta.trend.TRIXIndicator(c).trix()
     df["mi"] = ta.trend.MassIndex(h, l).mass_index()
 
+    # Volatility: how much the price swings (dc_w/kc_w = channel widths, rvol = yearly volatility)
     df["atr"] = ta.volatility.AverageTrueRange(h, l, c).average_true_range()
     df["atr_pct"] = df["atr"] / c
     df["ulcer"] = ta.volatility.UlcerIndex(c).ulcer_index()
@@ -113,6 +136,7 @@ def make_features(raw, horizon):
     df["vol_ratio"] = df["rvol5"] / df["rvol20"]
     df["vol_z20"] = (df["rvol5"] - df["rvol20"]) / df["rvol20"].rolling(60).std()
 
+    # Volume: how heavily the stock is traded
     df["obv"] = ta.volume.OnBalanceVolumeIndicator(c, v).on_balance_volume()
     df["vwap"] = (v * (h + l + c) / 3).cumsum() / v.cumsum()
     df["cmf"] = ta.volume.ChaikinMoneyFlowIndicator(h, l, c, v).chaikin_money_flow()
@@ -120,11 +144,13 @@ def make_features(raw, horizon):
     df["vol_rat20"] = v / v.rolling(20).mean()
     df["obv_ratio"] = df["obv"] / df["obv"].rolling(20).mean().replace(0, 1)
 
+    # Calendar: sine and cosine pairs, so that December sits next to January
     dow, month, quarter, doy = df.index.dayofweek, df.index.month, df.index.quarter, df.index.dayofyear
     for name, val, period in [("wk", dow, 5), ("yr", doy, 365.25), ("mo", month, 12), ("q", quarter, 4)]:
         df[f"sin_{name}"] = np.sin(2 * np.pi * val / period)
         df[f"cos_{name}"] = np.cos(2 * np.pi * val / period)
 
+    # Shape of the day's price bar, and the previous days
     o = df["Open"]
     df["hl_ratio"] = (h - l) / c
     df["co_ratio"] = (c - o) / o
@@ -142,11 +168,13 @@ def make_features(raw, horizon):
     level = [col for col in df.columns if col.startswith(
         ("sma", "ema", "bb_up", "bb_lo", "bb_mid", "lag_close", "ich_", "macd"))] + ["kama", "vwap", "dpo"]
     df[level] = df[level].div(c, axis=0)
+    df["eom"] = df["eom"] / c ** 2               # ease of movement is in dollars squared
     df = df.drop(columns=["obv", "atr"])         # kept as obv_ratio and atr_pct
 
     feats = [col for col in df.columns if col not in PRICE_COLS]
-    # Drop unusable days first (e.g. a zero-volume day makes some features infinite),
-    # so that "`horizon` rows later" really is `horizon` trading days later.
+    # Drop unusable days first (e.g. a zero-volume day makes some features infinite), so the
+    # targets, forecasts and scores all count the same rows. If a day in the middle is dropped,
+    # the few targets that cross it span one extra trading day.
     df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=feats)
     # Target: log-return from today's close to the close `horizon` trading days later.
     # It is empty for the last `horizon` days; those rows are kept for the live forecast.
@@ -155,8 +183,12 @@ def make_features(raw, horizon):
 
 
 def ml_models():
-    """(name, model, which inputs it gets: 's' = robust-scaled, 'q' = quantile-normalised)."""
-    mlp = dict(solver="adam", early_stopping=True, validation_fraction=0.15, verbose=False)
+    """(name, model, which inputs it gets: 's' = robust-scaled, 'q' = quantile-normalised).
+
+    The settings are fixed, not tuned for each stock. The three MLPs (neural networks) are kept
+    small, with a high `alpha` (a penalty on large weights), because about 900 training days are
+    few enough for a big network to memorise."""
+    mlp = dict(solver="adam", alpha=100, learning_rate_init=1e-3)
     return [
         ("XGBoost", xgb.XGBRegressor(n_estimators=1500, learning_rate=0.015, max_depth=7,
             subsample=0.8, colsample_bytree=0.75, min_child_weight=3, reg_alpha=0.05,
@@ -166,7 +198,7 @@ def ml_models():
             min_child_samples=10, random_state=42, verbose=-1), "s"),
         ("HistGBM", HistGradientBoostingRegressor(max_iter=500, learning_rate=0.03, max_depth=7,
             min_samples_leaf=10, l2_regularization=0.1, early_stopping=True,
-            validation_fraction=0.15, random_state=42), "s"),
+            random_state=42), "s"),
         ("GradBoost", GradientBoostingRegressor(n_estimators=600, learning_rate=0.02, max_depth=5,
             subsample=0.8, min_samples_leaf=5, loss="huber", random_state=42), "s"),
         ("ExtraTrees", ExtraTreesRegressor(n_estimators=400, max_depth=15, n_jobs=-1, random_state=42), "s"),
@@ -175,22 +207,16 @@ def ml_models():
         ("BayesRidge", BayesianRidge(max_iter=500), "q"),
         ("HuberReg", HuberRegressor(epsilon=1.35, max_iter=500, alpha=0.001), "q"),
         ("KNN", KNeighborsRegressor(n_neighbors=7, weights="distance", n_jobs=-1), "s"),
-        ("MLP-Deep", MLPRegressor(hidden_layer_sizes=(512, 256, 128, 64, 32), activation="relu",
-            alpha=1e-4, learning_rate_init=5e-4, max_iter=300, n_iter_no_change=20,
-            random_state=42, **mlp), "q"),
-        ("MLP-Wide", MLPRegressor(hidden_layer_sizes=(1024, 512, 256), activation="tanh",
-            alpha=1e-3, learning_rate_init=1e-3, max_iter=300, n_iter_no_change=20,
-            random_state=7, **mlp), "q"),
-        ("MLP-Residual", MLPRegressor(hidden_layer_sizes=(256, 512, 256, 128, 64, 32),
-            activation="logistic", alpha=5e-4, learning_rate="adaptive", learning_rate_init=1e-3,
-            max_iter=500, n_iter_no_change=25, random_state=13, **mlp), "q"),
+        ("MLP-Deep", MLPRegressor(hidden_layer_sizes=(32, 16, 8), activation="relu", random_state=42, **mlp), "q"),
+        ("MLP-Wide", MLPRegressor(hidden_layer_sizes=(64,), activation="tanh", random_state=7, **mlp), "q"),
+        ("MLP-Mid", MLPRegressor(hidden_layer_sizes=(32, 16), activation="logistic", random_state=13, **mlp), "q"),
     ]
 
 
 def fit_ml(name, model, X, y, horizon):
-    """XGBoost and LightGBM decide when to stop on the last 15% of the training rows,
-    leaving the validation set untouched for the ensemble weights."""
-    if name not in ("XGBoost", "LightGBM"):
+    """XGBoost, LightGBM, HistGBM and the MLPs decide when to stop on the last 15% of the training
+    rows, leaving the validation set untouched for the ensemble weights."""
+    if name not in ("XGBoost", "LightGBM", "HistGBM") and not name.startswith("MLP"):
         model.fit(X, y)
         return
     cut = int(len(X) * 0.85)
@@ -198,9 +224,28 @@ def fit_ml(name, model, X, y, horizon):
     eval_set = [(X[stop_rows], y[stop_rows])]
     if name == "XGBoost":
         model.fit(X[fit_rows], y[fit_rows], eval_set=eval_set, verbose=False)
+    elif name == "HistGBM":
+        model.fit(X[fit_rows], y[fit_rows], X_val=X[stop_rows], y_val=y[stop_rows])
+    elif name.startswith("MLP"):
+        fit_mlp(model, X[fit_rows], y[fit_rows], X[stop_rows], y[stop_rows])
     else:
         model.fit(X[fit_rows], y[fit_rows], eval_set=eval_set,
                   callbacks=[lgb.early_stopping(50, verbose=False)])
+
+
+def fit_mlp(model, X, y, X_stop, y_stop, max_epochs=200, patience=20):
+    """Train a neural network one pass (epoch) at a time and keep the version that did best on
+    the stop rows. Give up after `patience` passes without improvement (early stopping)."""
+    best_error, best_epoch = np.inf, 0
+    for epoch in range(max_epochs):
+        model.partial_fit(X, y)
+        error = np.mean((model.predict(X_stop) - y_stop) ** 2)
+        if error < best_error:
+            best_error, best_epoch = error, epoch
+            best_weights = [w.copy() for w in model.coefs_], [b.copy() for b in model.intercepts_]
+        elif epoch - best_epoch >= patience:
+            break
+    model.coefs_, model.intercepts_ = best_weights
 
 
 def holt_forecasts(close, fit, origins, horizon):
@@ -280,82 +325,117 @@ def next_trading_days(start, n):
     return days
 
 
-def run(ticker="NVDA", horizon=5, n_sim=20_000, log=print):
-    log(f"Downloading {ticker} prices...")
-    raw = load_prices(ticker)
-    df, feats = make_features(raw, horizon)
-    known = df[df["target"].notna()]                        # rows whose future price we know
-    if len(known) < 500:
-        raise ValueError(f"Only {len(known)} usable days for {ticker}; need at least 500.")
+def split_by_time(n_days, horizon):
+    """Row numbers for training (68%), validation (16%) and test (16%), oldest first.
 
-    # Split by time: 68% train, 16% validation, 16% test. A gap of `horizon` days after
-    # train and validation stops their targets from overlapping the next period.
-    n = len(known)
-    a, b = int(n * 0.68), int(n * 0.84)
-    tr, va, te = np.arange(0, a - horizon), np.arange(a, b - horizon), np.arange(b, n)
-    log(f"{len(df)} days, {len(feats)} features. Train {len(tr)}, validation {len(va)}, test {len(te)}.")
+    A gap of `horizon` days after training and validation stops their targets, which look
+    `horizon` days ahead, from overlapping the next period."""
+    val_start, test_start = int(n_days * 0.68), int(n_days * 0.84)
+    train = np.arange(0, val_start - horizon)
+    val = np.arange(val_start, test_start - horizon)
+    test = np.arange(test_start, n_days)
+    return train, val, test
 
-    X, y = known[feats].values, known["target"].values
-    close = df["Close"].values
-    sx, sy = RobustScaler().fit(X[tr]), StandardScaler().fit(y[tr, None])
-    qt = QuantileTransformer(output_distribution="normal", random_state=42).fit(sx.transform(X[tr]))
-    inputs = {"s": lambda Z: sx.transform(Z), "q": lambda Z: qt.transform(sx.transform(Z))}
-    to_y = lambda Z: sy.transform(Z[:, None]).ravel()
-    X_now = df[feats].values[-1:]                           # today's features, for the forecast
 
-    # Predicted prices on validation and test days, and the live forecast, per model
-    val, test, future = {}, {}, {}
+def ml_forecasts(df, feats, train, origins, horizon, log):
+    """Train each machine-learning model on the `train` rows, then forecast from every
+    row in `origins`. Returns {model name: forecast prices}."""
+    X, y, close = df[feats].values, df["target"].values, df["Close"].values
+
+    # The scalers learn from training rows only; using later rows would be peeking ahead
+    robust = RobustScaler().fit(X[train])
+    quantile = QuantileTransformer(output_distribution="normal", random_state=42).fit(robust.transform(X[train]))
+    target_scaler = StandardScaler().fit(y[train, None])
+    X_robust = robust.transform(X)
+    inputs = {"s": X_robust, "q": quantile.transform(X_robust)}
+    y_train = target_scaler.transform(y[train, None]).ravel()
+
+    forecasts = {}
     for name, model, kind in ml_models():
         log(f"  training {name}")
-        f = inputs[kind]
-        fit_ml(name, model, f(X[tr]), to_y(y[tr]), horizon)
-        to_price = lambda Z, rows: close[rows] * np.exp(sy.inverse_transform(model.predict(f(Z))[:, None]).ravel())
-        val[name], test[name] = to_price(X[va], va), to_price(X[te], te)
-        future[name] = float(to_price(X_now, [len(df) - 1])[0])
+        fit_ml(name, model, inputs[kind][train], y_train, horizon)
+        scaled = model.predict(inputs[kind][origins])
+        log_return = target_scaler.inverse_transform(scaled[:, None]).ravel()
+        forecasts[name] = close[origins] * np.exp(log_return)
+    return forecasts
 
+
+def time_series_forecasts(close, n_train, origins, horizon, log):
+    """Fit ARIMA, Holt and SARIMAX on the first `n_train` prices, then forecast from every
+    row in `origins`. Returns {model name: forecast prices}."""
     log("  training ARIMA, Holt, SARIMAX")
-    train_close = close[: a]
+    train_close = close[:n_train]
+    forecasts = {}
+
+    # Try nine ARIMA settings and keep the one with the lowest AIC (good fit, few parameters)
     best = None
     for order in itertools.product([1, 2, 3], [1], [1, 2, 3]):
         try:
-            m = ARIMA(train_close, order=order).fit()
-            if best is None or m.aic < best.aic:
-                best = m
+            fitted = ARIMA(train_close, order=order).fit()
+            if best is None or fitted.aic < best.aic:
+                best = fitted
         except Exception:
-            pass
-    ts_models = {}
+            pass                                            # this setting didn't fit; try the next
     if best is not None:
-        ts_models["ARIMA"] = lambda rows: statespace_forecasts(best, close, rows, horizon)
+        forecasts["ARIMA"] = statespace_forecasts(best, close, origins, horizon)
+
     holt = ExponentialSmoothing(train_close, trend="add", damped_trend=True).fit()
-    ts_models["Holt"] = lambda rows: holt_forecasts(close, holt, rows, horizon)
+    forecasts["Holt"] = holt_forecasts(close, holt, origins, horizon)
+
     try:
         sarimax = SARIMAX(train_close, order=(2, 1, 2), seasonal_order=(1, 1, 1, 5)).fit(disp=False, maxiter=200)
-        ts_models["SARIMAX"] = lambda rows: statespace_forecasts(sarimax, close, rows, horizon)
+        forecasts["SARIMAX"] = statespace_forecasts(sarimax, close, origins, horizon)
     except Exception as e:
         log(f"  SARIMAX skipped: {e}")
-    for name, fc in ts_models.items():
-        val[name], test[name] = fc(va), fc(te)
-        future[name] = float(fc(np.array([len(df) - 1]))[0])
+    return forecasts
 
-    # Leave out any model that produced missing or infinite numbers
-    invalid = [k for k in val if not all(np.isfinite(d[k]).all() for d in (val, test, future))]
-    for k in invalid:
-        log(f"  {k} dropped: it produced invalid numbers")
-        del val[k], test[k], future[k]
 
-    # Ensemble: weights from validation error only, so the test score stays honest
-    actual_va, actual_te = close[va + horizon], close[te + horizon]
-    inv = {k: 1 / np.sqrt(np.mean((actual_va - p) ** 2)) for k, p in val.items()}
-    w = {k: v / sum(inv.values()) for k, v in inv.items()}
-    test["Ensemble"] = sum(w[k] * test[k] for k in w)
-    future["Ensemble"] = sum(w[k] * future[k] for k in w)
+def ensemble_weights(actual, forecasts):
+    """Give each model a weight of 1 / its error (RMSE), scaled so the weights add up to 1."""
+    inverse = {name: 1 / np.sqrt(np.mean((actual - pred) ** 2)) for name, pred in forecasts.items()}
+    total = sum(inverse.values())
+    return {name: value / total for name, value in inverse.items()}
 
-    now_te = close[te]
-    base_mae = np.mean(np.abs(actual_te - now_te))
-    rows = {k: score(actual_te, p, now_te, base_mae) for k, p in test.items()}
-    rows["No change (baseline)"] = score(actual_te, now_te, now_te, base_mae)
-    table = pd.DataFrame(rows).T.sort_values("Error vs no change", ascending=False)
 
+def run(ticker="NVDA", horizon=5, n_sim=20_000, log=print):
+    """The whole forecast, step by step. Returns a dict with everything the charts and text need."""
+    # 1. Prices and features
+    log(f"Downloading {ticker} prices...")
+    df, feats = make_features(load_prices(ticker), horizon)
+    close = df["Close"].values
+    n_known = int(df["target"].notna().sum())               # days whose future price we know
+    if n_known < 500:
+        raise ValueError(f"Only {n_known} usable days for {ticker}; need at least 500.")
+
+    # 2. Split by time
+    train, val, test = split_by_time(n_known, horizon)
+    today = np.array([len(df) - 1])                         # the live forecast starts here
+    log(f"{len(df)} days, {len(feats)} features. Train {len(train)}, validation {len(val)}, test {len(test)}.")
+
+    # 3. Train the models and forecast from every validation day, every test day and today
+    origins = np.concatenate([val, test, today])
+    forecasts = ml_forecasts(df, feats, train, origins, horizon, log)
+    forecasts.update(time_series_forecasts(close, val[0], origins, horizon, log))
+    for name in [k for k, pred in forecasts.items() if not np.isfinite(pred).all()]:
+        log(f"  {name} dropped: it produced invalid numbers")
+        del forecasts[name]
+    val_pred = {k: pred[:len(val)] for k, pred in forecasts.items()}
+    test_pred = {k: pred[len(val):-1] for k, pred in forecasts.items()}
+    future = {k: float(pred[-1]) for k, pred in forecasts.items()}
+
+    # 4. Ensemble: weights from validation error only, so its test score stays honest
+    weights = ensemble_weights(close[val + horizon], val_pred)
+    test_pred["Ensemble"] = sum(weights[k] * test_pred[k] for k in weights)
+    future["Ensemble"] = sum(weights[k] * future[k] for k in weights)
+
+    # 5. Score everything on the test period against "the price stays the same"
+    now, actual = close[test], close[test + horizon]
+    base_mae = np.mean(np.abs(actual - now))
+    scores = {k: score(actual, pred, now, base_mae) for k, pred in test_pred.items()}
+    scores["No change (baseline)"] = score(actual, now, now, base_mae)
+    table = pd.DataFrame(scores).T.sort_values("Error vs no change", ascending=False)
+
+    # 6. Likely range
     log(f"Monte Carlo ({n_sim:,} paths)...")
     bands, prob_up = monte_carlo(df["Close"], horizon, n_sim)
 
@@ -365,10 +445,10 @@ def run(ticker="NVDA", horizon=5, n_sim=20_000, log=print):
         "last_date": last_date, "last_close": float(close[-1]),
         "future_dates": next_trading_days(last_date, horizon),
         "history": df["Close"].iloc[-65:],
-        "forecasts": future, "weights": w, "table": table,
+        "forecasts": future, "weights": weights, "table": table,
         "bands": bands, "prob_up": prob_up,
-        "test_start": known.index[te[0]], "test_end": known.index[te[-1]],
-        "test_up_share": np.mean(actual_te > now_te) * 100,
+        "test_start": df.index[test[0]], "test_end": df.index[test[-1]], "test_days": len(test),
+        "test_up_share": np.mean(actual > now) * 100,
     }
 
 
@@ -456,14 +536,16 @@ def headline(res):
 
 
 def verdict(res):
-    t = res["table"].drop("No change (baseline)")
+    t = res["table"].drop(["No change (baseline)", "Ensemble"])
     winners = t[t["Error vs no change"] >= 1]        # under 1% better counts as a tie
     period = f"{res['test_start']:%b %Y}–{res['test_end']:%b %Y}"
     if winners.empty:
         return f"No model clearly beat 'no change' on test data ({period})"
-    best = winners.index[0]
-    return (f"{len(winners)} of {len(t)} models beat 'no change' on test data ({period}); "
-            f"best: {best}, {winners.iloc[0]['Error vs no change']:.1f}% smaller error")
+    # Test periods overlap (Monday to Monday, Tuesday to Tuesday...), so there is far less
+    # evidence than there are test days. Even on random prices some models often "win".
+    separate = res["test_days"] // res["horizon"]
+    return (f"{len(winners)} of {len(t)} models beat 'no change' on test data ({period}),\n"
+            f"but it could be luck: that is only about {separate} separate {res['horizon']}-day periods")
 
 
 if __name__ == "__main__":

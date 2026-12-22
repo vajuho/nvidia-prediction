@@ -1,11 +1,9 @@
 """Web page for the forecast. Start it with:  streamlit run app.py"""
 
-from datetime import date
-
 import matplotlib.pyplot as plt
 import streamlit as st
 
-from nvidia_prediction import run, plot_forecast, plot_scores, headline, verdict
+from nvidia_prediction import run, last_completed_day, plot_forecast, plot_scores, headline, verdict
 
 st.set_page_config(page_title="Stock forecast", layout="centered")
 
@@ -15,8 +13,8 @@ with st.sidebar:
     n_sim = st.select_slider("Monte Carlo paths", [2_000, 5_000, 20_000, 50_000], 20_000)
 
 
-# Cache results per settings and day: changing back to earlier settings is instant,
-# and the models retrain with fresh prices the next day.
+# Cache results per settings and trading day: changing back to earlier settings is instant,
+# and the models retrain once a new trading day has closed.
 @st.cache_data(show_spinner=False)
 def forecast(ticker, horizon, n_sim, day):
     return run(ticker, horizon, n_sim, log=lambda msg: None)
@@ -24,7 +22,7 @@ def forecast(ticker, horizon, n_sim, day):
 
 with st.spinner(f"Training 16 models on {ticker}, about 30 seconds..."):
     try:
-        res = forecast(ticker, horizon, n_sim, date.today())
+        res = forecast(ticker, horizon, n_sim, last_completed_day())
     except ValueError as e:
         st.error(str(e))
         st.stop()
