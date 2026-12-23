@@ -14,13 +14,13 @@ The goal is to learn, not to beat the market.
 
 ![NVDA forecast chart and model scores from December 2026](example_forecast.png)
 
-**Top:** a forecast from mid-December 2026, and it missed. The likely range was $111 to $140, and
-the stock closed at $141.44 on December 21.
+**Top:** a forecast from the closing price on December 21, 2026. The range is wide, and it can still
+miss: an earlier version said $111 to $140 for December 21, and the stock closed at $141.44.
 
 **Bottom:** the main lesson. None of the models clearly beat "no change". Short-term stock moves are
 close to random, so a model that can't beat the simple guess shouldn't be trusted.
 
-The code has changed since this chart was made, so a new run gives different scores.
+A new run gives different scores, because the prices change every day.
 
 ## Setup
 
@@ -44,7 +44,7 @@ Activate the environment first with `source .venv/bin/activate`. Then pick one:
 |---|---|
 | `streamlit run app.py` | Opens a web page where you choose the stock and the number of days |
 | `python nvidia_prediction.py` | Prints the results and saves a chart |
-| `python test_forecast.py` | Runs ten quick checks, no internet needed |
+| `python test_forecast.py` | Runs 14 quick checks, no internet needed |
 
 A forecast takes about 30 seconds.
 
@@ -64,15 +64,16 @@ To follow the code, start at `run()` in `nvidia_prediction.py`. It goes through 
 
 ## Reading the scores
 
-- **Error vs no change:** +5 means 5% less error than guessing "no change". Below +1 is a tie.
+- **Error vs no change:** +5 means 5% less error than guessing "no change". Between -1 and +1 is a tie,
+  and anything lower is worse than guessing.
 - **Up/down right:** how often the direction was right. Compare it with always guessing "up", not with 50%.
 - **Beware of luck:** with 16 models, some can look good by chance, even on random prices.
 
 ## Limitations
 
 - The range assumes the stock is always about as jumpy as its 6-year average, so it is too narrow in
-  wild markets. In a test on 40 large US stocks from 2024 to 2026, the 1-day range held 87% of prices
-  instead of 90%, and only 80% in wild markets.
+  wild markets. In a one-off test on 40 large US stocks from 2024 to 2026 (the script isn't in this
+  repo), the 1-day range held about 87% of prices instead of 90%, and only about 80% in wild markets.
 - The models learn only from the oldest 68% of the data, so they haven't trained on the last 20 months or so.
 - Dates follow the US market calendar, so they can be slightly off for other markets.
 - Tickers without trading volume, such as currency pairs, don't work.

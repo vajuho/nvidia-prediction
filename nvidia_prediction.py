@@ -68,9 +68,10 @@ def load_prices(ticker, years=6):
     raw = raw[raw.index.date <= last_completed_day()]
     if (raw["Volume"] == 0).all():
         raise ValueError(f"'{ticker}' has no trading volume data, which the models need.")
-    # Round to cents: Yahoo's adjusted prices wobble in the 5th decimal between downloads,
-    # which would otherwise change the results slightly on every run. Prices that have been
-    # under $10 keep 4 decimals, because a cent is a big step for them.
+    # Round to cents: Yahoo's adjusted prices wobble in the 5th decimal between downloads.
+    # Rounding removes most of that, but a few prices can still land one cent apart, so scores
+    # may differ very slightly between runs. Prices that have been under $10 keep 4 decimals,
+    # because a cent is a big step for them.
     decimals = 2 if raw["Close"].min() >= 10 else 4
     return raw.round({col: decimals for col in ["Open", "High", "Low", "Close"]})
 
@@ -325,6 +326,17 @@ def next_trading_days(start, n):
     return days
 
 
+def stale_warning(last_date):
+    """A warning if a trading day after `last_date` is already over, otherwise None.
+
+    Yahoo sometimes leaves a day empty for a while. The forecast then starts from an older price."""
+    next_day = next_trading_days(last_date, 1)[0]
+    if next_day.date() > last_completed_day():
+        return None
+    return (f"Yahoo has no usable price for {next_day:%a %b %d} yet, so this forecast starts from "
+            f"an older close ({last_date:%a %b %d}). Try again later.")
+
+
 def split_by_time(n_days, horizon):
     """Row numbers for training (68%), validation (16%) and test (16%), oldest first.
 
@@ -401,7 +413,10 @@ def run(ticker="NVDA", horizon=5, n_sim=20_000, log=print):
     """The whole forecast, step by step. Returns a dict with everything the charts and text need."""
     # 1. Prices and features
     log(f"Downloading {ticker} prices...")
-    df, feats = make_features(load_prices(ticker), horizon)
+    raw = load_prices(ticker)
+    if len(raw) < 500:                                      # too few rows to even calculate the features
+        raise ValueError(f"{ticker} has only {len(raw)} days of prices; the models need about 3 years.")
+    df, feats = make_features(raw, horizon)
     close = df["Close"].values
     n_known = int(df["target"].notna().sum())               # days whose future price we know
     if n_known < 500:
@@ -442,7 +457,7 @@ def run(ticker="NVDA", horizon=5, n_sim=20_000, log=print):
     last_date = df.index[-1]
     return {
         "ticker": ticker, "horizon": horizon, "n_sim": n_sim,
-        "last_date": last_date, "last_close": float(close[-1]),
+        "last_date": last_date, "last_close": float(close[-1]), "warning": stale_warning(last_date),
         "future_dates": next_trading_days(last_date, horizon),
         "history": df["Close"].iloc[-65:],
         "forecasts": future, "weights": weights, "table": table,
@@ -551,9 +566,12 @@ def verdict(res):
 if __name__ == "__main__":
     res = run()
     last, fc = res["last_close"], res["forecasts"]
+    if res["warning"]:
+        print(f"\nWARNING: {res['warning']}")
     print(f"\nLast close {res['last_date']:%a %b %d, %Y}: ${last:,.2f}")
     print(headline(res))
-    print(f"Chance the price ends higher (Monte Carlo): {res['prob_up']:.0f}%\n")
+    print(f"Chance the price ends higher: {res['prob_up']:.0f}% "
+          f"(simulated from past moves, separate from the models' forecast)\n")
     print(verdict(res))
     print(f"Up/down base rate in the test period: {res['test_up_share']:.0f}% of "
           f"{res['horizon']}-day periods went up\n")

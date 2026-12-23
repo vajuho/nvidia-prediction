@@ -20,12 +20,17 @@ def forecast(ticker, horizon, n_sim, day):
     return run(ticker, horizon, n_sim, log=lambda msg: None)
 
 
+day = last_completed_day()
 with st.spinner(f"Training 16 models on {ticker}, about 30 seconds..."):
     try:
-        res = forecast(ticker, horizon, n_sim, last_completed_day())
+        res = forecast(ticker, horizon, n_sim, day)
     except ValueError as e:
         st.error(str(e))
         st.stop()
+
+if res["warning"]:
+    st.warning(res["warning"])
+    forecast.clear(ticker, horizon, n_sim, day)       # don't keep it: Yahoo may fill the gap soon
 
 last, ens = res["last_close"], res["forecasts"]["Ensemble"]
 st.subheader(headline(res))
@@ -34,6 +39,8 @@ c1, c2, c3 = st.columns(3)
 c1.metric(f"Close {res['last_date']:%b %d}", f"${last:,.2f}")
 c2.metric("Models' forecast", f"${ens:,.2f}", f"{(ens - last) / last * 100:+.1f}%")
 c3.metric("Chance it ends higher", f"{res['prob_up']:.0f}%")
+st.caption("The chance comes from simulating the stock's past moves, not from the models, "
+           "so the two can point in different directions.")
 st.pyplot(plot_forecast(res))
 st.caption("Shaded: where 50% and 90% of simulated price paths end. Green line: the models' ensemble forecast.")
 
